@@ -5,9 +5,11 @@
 #include "../fake_assetmanager.h"
 #include <baron/baron.h>
 #include <android/native_activity.h>
+#include "../game_activity.h"
 #include <game_window.h>
 #include <condition_variable>
 #include <mutex>
+#include <cstdint>
 #include "../text_input_handler.h"
 
 struct JniSupport {
@@ -21,6 +23,14 @@ private:
     Baron::Jvm vm;
     ANativeActivityCallbacks nativeActivityCallbacks;
     ANativeActivity nativeActivity;
+    GameActivityCallbacks gameActivityCallbacks;
+    // The AGDK's NativeCode struct that contains GameActivity is 632 bytes (0x278),
+    // much larger than our 80-byte GameActivity header. GameActivity_onCreate accesses
+    // internal fields at offsets up to 0x150+. We must allocate the full size.
+    static constexpr size_t GAME_ACTIVITY_ALLOC_SIZE = 0x278; // 632 bytes
+    alignas(16) uint8_t gameActivityStorage[GAME_ACTIVITY_ALLOC_SIZE] = {};
+    GameActivity& gameActivity = *reinterpret_cast<GameActivity*>(gameActivityStorage);
+    bool useGameActivity = false;
     std::shared_ptr<MainActivity> activity;
     jobject activityRef;
     std::unique_ptr<FakeAssetManager> assetManager;
@@ -42,6 +52,8 @@ public:
     void registerMinecraftNatives(void *(*symResolver)(const char *));
 
     void startGame(ANativeActivity_createFunc *activityOnCreate);
+
+    void startGameActivity(GameActivity_createFunc *activityOnCreate);
 
     void stopGame();
 

@@ -1,20 +1,43 @@
 #include <cstdio>
 #include <cstring>
 #include <cerrno>
+#include <cstdint>
 #include <FileUtil.h>
 #include <sys/types.h>
-#include <dirent.h>
 #include <log.h>
 #include <android/compat.h>
 #include "fake_assetmanager.h"
+
+// libminecraftpe was compiled against Android bionic NDK headers and assumes
+// the bionic dirent layout for any directory-iteration data it touches.
+// FakeAssetManager used to use the native macOS dirent — that's a documented
+// layout mismatch (bionic has d_name[256] inline at a fixed offset; macOS
+// has d_name[1024] at a different offset). Forward to libc-shim's bionic-
+// compatible opendir/readdir to make the data match.
+namespace shim {
+    namespace bionic {
+        struct dirent {
+            uint64_t d_ino;
+            int64_t d_off;
+            unsigned short d_reclen;
+            unsigned char d_type;
+            char d_name[256];
+        };
+        struct DIR;
+    }
+    bionic::DIR *opendir(const char *name);
+    void closedir(bionic::DIR *dir);
+    bionic::dirent *readdir(bionic::DIR *dir);
+    void rewinddir(bionic::DIR *dir);
+}
 
 struct AAsset {
     std::string buffer;
     size_t offset = 0;
 };
 struct AAssetDir {
-    DIR *dir;
-    dirent *ent;
+    shim::bionic::DIR *dir;
+    shim::bionic::dirent *ent;
 };
 
 FakeAssetManager::FakeAssetManager(std::string rootDir) {
@@ -27,9 +50,6 @@ namespace fake_assetmanager {
 
 AAsset *AAssetManager_open(FakeAssetManager *amgr, const char* filename, int mode) {
     std::string fullPath = amgr->rootDir + filename;
-#ifndef NDEBUG
-    Log::trace("AAssetManager", "AAssetManager_open %s\n", fullPath.c_str());
-#endif
 
     std::string content;
     if (!FileUtil::readFile(fullPath, content))
@@ -46,7 +66,7 @@ AAssetDir *AAssetManager_openDir(FakeAssetManager *amgr, const char *dirname) {
     Log::trace("AAssetManager", "AAssetManager_openDir %s\n", fullPath.c_str());
 #endif
 
-    DIR *d = opendir(fullPath.c_str());
+    shim::bionic::DIR *d = shim::opendir(fullPath.c_str());
     if (!d)
         return nullptr;
 
@@ -84,6 +104,7 @@ off64_t AAsset_seek64(AAsset *asset, off64_t offset, int whence) {
     }
     if ((ssize_t) newOffset < 0)
         return -EINVAL;
+    asset->offset = newOffset;
     return (off64_t) newOffset;
 }
 
@@ -112,23 +133,29 @@ const void *AAsset_getBuffer(AAsset *asset) {
 }
 
 void AAssetDir_close(AAssetDir *assetDir) {
-    if (assetDir)
-        closedir(assetDir->dir);
+    if (!assetDir) return;
+    shim::closedir(assetDir->dir);
     delete assetDir;
 }
 
 
 void AAssetDir_rewind(AAssetDir *assetDir) {
-    rewinddir(assetDir->dir);
+    if (assetDir) shim::rewinddir(assetDir->dir);
 }
 
 const char *AAssetDir_getNextFileName(AAssetDir *assetDir) {
     if (!assetDir)
         return nullptr;
-    assetDir->ent = readdir(assetDir->dir);
-    if (!assetDir->ent)
-        return nullptr;
-    return assetDir->ent->d_name;
+    // Skip . and .. entries (Android AAssetDir doesn't return them)
+    while ((assetDir->ent = shim::readdir(assetDir->dir)) != nullptr) {
+        const char *name = assetDir->ent->d_name;
+        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))
+            continue;
+        fprintf(stderr, "[fake-asset] getNextFileName -> %s (ent=%p)\n",
+                name, (void*)assetDir->ent);
+        return name;
+    }
+    return nullptr;
 }
 
 }

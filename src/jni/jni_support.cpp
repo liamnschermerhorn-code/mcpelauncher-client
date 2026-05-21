@@ -1,4 +1,13 @@
 #include <log.h>
+#include <cstring>
+#include <cstdlib>
+#include <cstdint>
+#include <atomic>
+#include <typeinfo>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <cerrno>
+#include <FileUtil.h>
 #include <mcpelauncher/path_helper.h>
 #include <mcpelauncher/linker.h>
 #include "jni_support.h"
@@ -7,6 +16,16 @@
 #include "package_source.h"
 #include "../xbox_live_helper.h"
 #include "http_stub.h"
+#include "../fake_looper.h"
+#include "crypto.h"
+#include "xbox_httpclient.h"
+
+static jobject jni_Class_getClassLoader(JNIEnv* env, jobject) {
+    // Return the singleton ClassLoader instance
+    auto loader = ClassLoader::getInstance();
+    FakeJni::JniEnvContext ctx;
+    return ctx.getJniEnv().createLocalReference(std::static_pointer_cast<FakeJni::JObject>(loader));
+}
 
 void JniSupport::registerJniClasses() {
     vm.registerClass<FakeJni::JArray<FakeJni::JString>>();
@@ -14,10 +33,26 @@ void JniSupport::registerJniClasses() {
     vm.registerClass<File>();
     vm.registerClass<ClassLoader>();
 
+    // Register getClassLoader on java/lang/Class (needed by Minecraft 1.20+ JNI_OnLoad)
+    {
+        JNINativeMethod method;
+        method.name = (char*)"getClassLoader";
+        method.signature = (char*)"()Ljava/lang/ClassLoader;";
+        method.fnPtr = (void*)jni_Class_getClassLoader;
+        FakeJni::JClass::getDescriptor()->registerMethod(new FakeJni::JMethodID(&method));
+    }
+
     vm.registerClass<BuildVersion>();
     vm.registerClass<Context>();
     vm.registerClass<ContextWrapper>();
     vm.registerClass<HardwareInfo>();
+    vm.registerClass<NotificationListenerService>();
+    vm.registerClass<IBinder>();
+    vm.registerClass<View>();
+    vm.registerClass<Window>();
+    vm.registerClass<Display>();
+    vm.registerClass<WindowManager>();
+    vm.registerClass<InputMethodManager>();
     vm.registerClass<Activity>();
     vm.registerClass<NativeActivity>();
     vm.registerClass<MainActivity>();
@@ -47,6 +82,19 @@ void JniSupport::registerJniClasses() {
     vm.registerClass<Header>();
     vm.registerClass<HTTPResponse>();
     vm.registerClass<HTTPRequest>();
+
+    vm.registerClass<Base64>();
+    vm.registerClass<KeySpec>();
+    vm.registerClass<X509EncodedKeySpec>();
+    vm.registerClass<PublicKey>();
+    vm.registerClass<KeyFactory>();
+    vm.registerClass<Signature>();
+    vm.registerClass<Arrays>();
+
+    vm.registerClass<HttpClientRequest>();
+    vm.registerClass<HttpClientResponse>();
+    vm.registerClass<NetworkObserver>();
+    vm.registerClass<HttpClientWebSocket>();
 }
 
 void JniSupport::registerMinecraftNatives(void *(*symResolver)(const char *)) {
@@ -57,7 +105,8 @@ void JniSupport::registerMinecraftNatives(void *(*symResolver)(const char *)) {
             {"nativeSetTextboxText", "(Ljava/lang/String;)V"},
             {"nativeReturnKeyPressed", "()V"},
             {"nativeOnPickImageSuccess", "(JLjava/lang/String;)V"},
-            {"nativeOnPickImageCancel", "(J)V"}
+            {"nativeOnPickImageCancel", "(J)V"},
+            {"nativeRunNativeCallbackOnUiThread", "(J)V"}
     }, symResolver);
     registerNatives(NativeStoreListener::getDescriptor(), {
             {"onStoreInitialized", "(JZ)V"}
@@ -70,6 +119,9 @@ void JniSupport::registerMinecraftNatives(void *(*symResolver)(const char *)) {
 
 JniSupport::JniSupport() : textInput([this](std::string const &str) { return onSetTextboxText(str); }) {
     registerJniClasses();
+    // Publish the VM so the libcurl worker thread can attach a JNIEnv when
+    // firing libHttpClient.Android.so's response callbacks back into the game.
+    xboxhttp::setVm(&vm);
 }
 
 void JniSupport::registerNatives(std::shared_ptr<FakeJni::JClass const> clazz,
@@ -96,10 +148,166 @@ void JniSupport::registerNatives(std::shared_ptr<FakeJni::JClass const> clazz,
         throw std::runtime_error("RegisterNatives failed");
 }
 
+// The bad_function_call originates at libminecraftpe+0x10cadae4 (a bl into
+// std::function::operator() on an empty function). The containing function is
+// anonymous (stripped) and starts at +0x10cadad0. Patch its first instruction
+// to `ret` (0xd65f03c0) so the 3 std::function listener invocations are
+// skipped. Without this, ONE of the 3 listeners is empty → terminate.
+static void patchHeadphonesNoOp() {
+    extern std::atomic<uint64_t> g_libminecraftpe_load_base;
+    uint64_t base = g_libminecraftpe_load_base.load(std::memory_order_relaxed);
+    if (!base) {
+        fprintf(stderr, "[hp-patch] libminecraftpe load_base unknown\n");
+        return;
+    }
+    // Patch each containing function's prologue to `ret` — safer than NOP'ing
+    // the throw bl (which leaves the function half-done and crashes downstream).
+    // The function returns early without doing its work, but doesn't throw.
+    static const uintptr_t kPrologueOffsets[] = {
+        0x10cadad0, // (1) headphones-related — startup crash
+        0x10e4c050, // (2) post-dialog throw (called from +0x91dd9a8) —
+                    //     identified via disassembly, clean function entry.
+    };
+    for (uintptr_t off : kPrologueOffsets) {
+        uint32_t* code = (uint32_t*)(base + off);
+        uint32_t original = code[0];
+        uintptr_t pgsz = 16384;
+        uintptr_t page = (uintptr_t)code & ~(pgsz - 1);
+        if (mprotect((void*)page, pgsz, PROT_READ | PROT_WRITE) != 0) {
+            fprintf(stderr, "[hp-patch] mprotect RW @ libmcp+0x%lx failed errno=%d\n",
+                    off, errno);
+            continue;
+        }
+        code[0] = 0xd65f03c0; // ret
+        if (mprotect((void*)page, pgsz, PROT_READ | PROT_EXEC) != 0) {
+            fprintf(stderr, "[hp-patch] mprotect RX restore @ libmcp+0x%lx failed errno=%d\n",
+                    off, errno);
+        }
+        __builtin___clear_cache((char*)code, (char*)code + 4);
+        fprintf(stderr, "[hp-patch] bad_function_call site libmcp+0x%lx: 0x%08x -> ret\n",
+                off, original);
+    }
+}
+
+static void patchV8RwxFlag() {
+    void* h = linker::dlopen("libminecraftpe.so", 0);
+    if (!h) {
+        fprintf(stderr, "[v8-patch] libminecraftpe handle null, cannot patch\n");
+        return;
+    }
+    auto* flag = (uint8_t*)linker::dlsym(
+        h, "_ZN2v88internal25FLAG_write_code_using_rwxE");
+    if (!flag) {
+        fprintf(stderr, "[v8-patch] FLAG_write_code_using_rwx symbol not found\n");
+        return;
+    }
+    fprintf(stderr, "[v8-patch] FLAG_write_code_using_rwx was %u @ %p, setting to 0\n",
+            (unsigned)*flag, (void*)flag);
+    *flag = 0;
+}
+
+// libminecraftpe ships its own libc++_shared.so with its own std::terminate
+// handler that just prints "libc++abi: terminating..." and abort()s. Hook
+// std::set_terminate inside THAT runtime to install our handler that prints
+// the exception type, an extended message, and a frame-pointer backtrace.
+extern std::atomic<uint64_t> g_libminecraftpe_load_base;
+static void* g_libcxx_handle = nullptr;
+static const std::type_info* (*g_cxa_current_exception_type)() = nullptr;
+
+static void mcpelauncher_ndk_terminate() {
+    const char* type_name = "<unknown>";
+    if (g_cxa_current_exception_type) {
+        const std::type_info* ti = g_cxa_current_exception_type();
+        if (ti) type_name = ti->name();
+    }
+    fprintf(stderr, "\n=== [ndk-terminate] libminecraftpe libc++_shared.so terminate fired ===\n");
+    fprintf(stderr, "    exception type (mangled): %s\n", type_name);
+    // Stack walk via fp chain to identify throw site
+    uint64_t fp = (uint64_t)__builtin_frame_address(0);
+    uint64_t base = g_libminecraftpe_load_base.load(std::memory_order_relaxed);
+    fprintf(stderr, "    frame-pointer chain (libminecraftpe load_base=0x%llx):\n",
+            (unsigned long long)base);
+    for (int frame = 0; frame < 24; frame++) {
+        if (fp == 0 || (fp & 7)) break;
+        uint64_t frame_data[2] = {0};
+        memcpy(frame_data, (void*)fp, sizeof(frame_data));
+        uint64_t lr = frame_data[1];
+        uint64_t lr_off = (base && lr > base) ? (lr - base) : 0;
+        fprintf(stderr, "      #%-2d lr=0x%llx%s\n",
+                frame, (unsigned long long)lr,
+                lr_off ? " libminecraftpe+0x" : "");
+        if (lr_off) fprintf(stderr, "            offset 0x%llx\n",
+                            (unsigned long long)lr_off);
+        uint64_t next_fp = frame_data[0];
+        if (next_fp <= fp) break;
+        fp = next_fp;
+    }
+    fflush(stderr);
+    _exit(99);
+}
+
+// Global bad_function_call suppressor: patch libc++_shared.so's __cxa_throw to
+// immediately return. When std::function tries to throw, throw silently fails,
+// caller continues. Compiler-inserted unreachable traps after the throw may
+// fire EXC_BREAKPOINT (BRK) which our Mach handler catches and skips.
+static void patchCxaThrowNoOp() {
+    void* lib = linker::dlopen("libc++_shared.so", 0);
+    if (!lib) {
+        fprintf(stderr, "[cxa-patch] libc++_shared.so handle null\n");
+        return;
+    }
+    void* fn = linker::dlsym(lib, "__cxa_throw");
+    if (!fn) {
+        fprintf(stderr, "[cxa-patch] __cxa_throw symbol not found\n");
+        return;
+    }
+    uint32_t* code = (uint32_t*)fn;
+    uint32_t original = code[0];
+    uintptr_t pgsz = 16384;
+    uintptr_t page = (uintptr_t)code & ~(pgsz - 1);
+    if (mprotect((void*)page, pgsz, PROT_READ | PROT_WRITE) != 0) {
+        fprintf(stderr, "[cxa-patch] mprotect RW failed errno=%d\n", errno);
+        return;
+    }
+    code[0] = 0xd65f03c0; // ret
+    if (mprotect((void*)page, pgsz, PROT_READ | PROT_EXEC) != 0) {
+        fprintf(stderr, "[cxa-patch] mprotect RX failed errno=%d\n", errno);
+    }
+    __builtin___clear_cache((char*)code, (char*)code + 4);
+    fprintf(stderr, "[cxa-patch] __cxa_throw @ %p: 0x%08x -> ret (global bad_function_call suppression)\n",
+            fn, original);
+}
+
+static void installNdkTerminateHandler() {
+    if (g_libcxx_handle) return; // already installed
+    g_libcxx_handle = linker::dlopen("libc++_shared.so", 0);
+    if (!g_libcxx_handle) {
+        fprintf(stderr, "[ndk-terminate] libc++_shared.so handle null, cannot install\n");
+        return;
+    }
+    // std::set_terminate(void(*)()) -> previous handler. Mangled standard sig.
+    using set_terminate_fn = void (*)(void(*)());
+    auto setterm = (set_terminate_fn)linker::dlsym(
+        g_libcxx_handle, "_ZSt13set_terminatePFvvE");
+    g_cxa_current_exception_type = (const std::type_info* (*)())linker::dlsym(
+        g_libcxx_handle, "__cxa_current_exception_type");
+    if (!setterm) {
+        fprintf(stderr, "[ndk-terminate] _ZSt13set_terminatePFvvE not found\n");
+        return;
+    }
+    setterm(mcpelauncher_ndk_terminate);
+    fprintf(stderr, "[ndk-terminate] installed handler in libc++_shared.so (cxa_type=%p)\n",
+            (void*)g_cxa_current_exception_type);
+}
+
 void JniSupport::startGame(ANativeActivity_createFunc *activityOnCreate) {
     FakeJni::LocalFrame frame (vm);
 
     vm.attachLibrary("libminecraftpe.so", "", {linker::dlopen, linker::dlsym, linker::dlclose});
+    patchV8RwxFlag();
+    patchHeadphonesNoOp();
+    // patchCxaThrowNoOp(); // disabled — globally suppressing __cxa_throw caused recursive abort
+    installNdkTerminateHandler();
 
     auto clz = vm.findClass("android/os/Build$VERSION");
     auto clzRef = (jclass) frame.getJniEnv().createLocalReference(std::const_pointer_cast<FakeJni::JClass>(clz));
@@ -141,13 +349,126 @@ void JniSupport::startGame(ANativeActivity_createFunc *activityOnCreate) {
     nativeActivityCallbacks.onResume(&nativeActivity);
 }
 
+void JniSupport::startGameActivity(GameActivity_createFunc *activityOnCreate) {
+    useGameActivity = true;
+    FakeJni::LocalFrame frame (vm);
+
+    vm.attachLibrary("libminecraftpe.so", "", {linker::dlopen, linker::dlsym, linker::dlclose});
+    patchV8RwxFlag();
+    patchHeadphonesNoOp();
+    // patchCxaThrowNoOp(); // disabled — globally suppressing __cxa_throw caused recursive abort
+    installNdkTerminateHandler();
+
+    auto clz = vm.findClass("android/os/Build$VERSION");
+    auto clzRef = (jclass) frame.getJniEnv().createLocalReference(std::const_pointer_cast<FakeJni::JClass>(clz));
+    auto sdkInt = frame.getJniEnv().GetStaticFieldID(clzRef, "SDK_INT", "I");
+    jint test = frame.getJniEnv().GetStaticIntField(clzRef, sdkInt);
+    if (test != 27)
+        abort();
+
+    activity = std::make_shared<MainActivity>();
+    activityRef = vm.createGlobalReference(activity);
+
+    activity->textInput = &textInput;
+    activity->quitCallback = [this]() { requestExitGame(); };
+    activity->storageDirectory = PathHelper::getPrimaryDataDirectory();
+    // GameActivity games (1.20+) request assets with "assets/" prefix already included
+    // (e.g. "assets/bootstrap.json"). Detect the directory layout:
+    //   - Normal: <game-dir>/assets/bootstrap.json  → root = <game-dir>
+    //   - Nested: <game-dir>/assets/assets/bootstrap.json → root = <game-dir>/assets
+    {
+        std::string gameDir = PathHelper::getGameDir();
+        std::string assetRoot;
+        if (FileUtil::exists(gameDir + "assets/assets/bootstrap.json")) {
+            assetRoot = gameDir + "assets";
+            Log::info("JniSupport", "Detected nested asset layout, root='%s'", assetRoot.c_str());
+        } else {
+            assetRoot = gameDir;
+            Log::info("JniSupport", "Detected normal asset layout, root='%s'", assetRoot.c_str());
+        }
+        assetManager = std::make_unique<FakeAssetManager>(assetRoot);
+    }
+
+    XboxLiveHelper::getInstance().setJvm(&vm);
+
+    memset(&gameActivityCallbacks, 0, sizeof(gameActivityCallbacks));
+
+    // Allocate the full NativeCode-sized struct (632 bytes) on the heap
+    // to match what initializeNativeCode would allocate
+    auto* heapActivity = (GameActivity*)calloc(1, 0x278);
+    // Copy the reference to point to heap allocation
+    // (gameActivity reference still points to member storage, but we'll use heapActivity)
+    heapActivity->callbacks = &gameActivityCallbacks;
+    heapActivity->vm = (JavaVM *) &vm;
+    heapActivity->assetManager = (AAssetManager *) assetManager.get();
+    heapActivity->env = (JNIEnv *) &frame.getJniEnv();
+    heapActivity->internalDataPath = strdup("/internal");
+    heapActivity->externalDataPath = strdup("/external");
+    heapActivity->javaGameActivity = activityRef;
+    heapActivity->sdkVersion = activity->getAndroidVersion();
+    heapActivity->instance = nullptr;
+    heapActivity->obbPath = strdup("/obb");
+
+    // Copy to member for other code that references gameActivity
+    memcpy(&gameActivity, heapActivity, sizeof(GameActivity));
+
+    Log::info("JniSupport", "Invoking GameActivity_onCreate (heapActivity=%p, assetManager=%p)",
+              (void*)heapActivity, (void*)heapActivity->assetManager);
+    activityOnCreate(heapActivity, nullptr, 0);
+
+    Log::info("JniSupport", "GameActivity_onCreate returned, instance=%p", heapActivity->instance);
+
+    // Copy back to member for other code
+    memcpy(&gameActivity, heapActivity, sizeof(GameActivity));
+
+    // Call lifecycle callbacks directly — these are function pointers set by
+    // GameActivity_onCreate pointing into the game's native_app_glue code.
+    // Each call internally writes the correct GameActivity command enum value
+    // to the pipe and blocks until the game thread processes it via
+    // android_app_pre_exec_cmd / onAppCmd / android_app_post_exec_cmd.
+    // No sleep needed: GameActivity_onCreate already blocks until running == 1.
+    Log::info("JniSupport", "Calling GameActivity lifecycle callbacks directly");
+    if (gameActivityCallbacks.onStart) {
+        Log::info("JniSupport", "Calling onStart");
+        gameActivityCallbacks.onStart(heapActivity);
+    }
+    if (gameActivityCallbacks.onResume) {
+        Log::info("JniSupport", "Calling onResume");
+        gameActivityCallbacks.onResume(heapActivity);
+    }
+    if (gameActivityCallbacks.onNativeWindowCreated) {
+        Log::info("JniSupport", "Calling onNativeWindowCreated(window=%p)", (void*)window);
+        gameActivityCallbacks.onNativeWindowCreated(heapActivity, window);
+    }
+    if (gameActivityCallbacks.onNativeWindowResized) {
+        int w = options.windowWidth, h = options.windowHeight;
+        Log::info("JniSupport", "Calling onNativeWindowResized(window=%p, %dx%d)", (void*)window, w, h);
+        gameActivityCallbacks.onNativeWindowResized(heapActivity, window, w, h);
+    }
+    if (gameActivityCallbacks.onWindowFocusChanged) {
+        Log::info("JniSupport", "Calling onWindowFocusChanged(true)");
+        gameActivityCallbacks.onWindowFocusChanged(heapActivity, true);
+    }
+    Log::info("JniSupport", "All lifecycle callbacks completed");
+}
+
 void JniSupport::stopGame() {
     FakeJni::LocalFrame frame (vm);
 
-    Log::trace("JniSupport", "Invoking stop activity callbacks\n");
-    nativeActivityCallbacks.onPause(&nativeActivity);
-    nativeActivityCallbacks.onStop(&nativeActivity);
-    nativeActivityCallbacks.onDestroy(&nativeActivity);
+    if (useGameActivity) {
+        Log::trace("JniSupport", "Invoking stop GameActivity callbacks\n");
+        if (gameActivityCallbacks.onPause)
+            gameActivityCallbacks.onPause(&gameActivity);
+        if (gameActivityCallbacks.onStop)
+            gameActivityCallbacks.onStop(&gameActivity);
+        if (gameActivityCallbacks.onDestroy)
+            gameActivityCallbacks.onDestroy(&gameActivity);
+    } else {
+        Log::trace("JniSupport", "Invoking stop activity callbacks\n");
+        nativeActivityCallbacks.onPause(&nativeActivity);
+        nativeActivityCallbacks.onStop(&nativeActivity);
+        nativeActivityCallbacks.onDestroy(&nativeActivity);
+    }
 
     Log::trace("JniSupport", "Waiting for looper clean up\n");
     std::unique_lock<std::mutex> lock (gameExitMutex);

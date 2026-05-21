@@ -8,7 +8,7 @@
 
 WindowCallbacks::WindowCallbacks(GameWindow &window, JniSupport &jniSupport, FakeInputQueue &inputQueue) :
     window(window), jniSupport(jniSupport), inputQueue(inputQueue) {
-    useDirectMouseInput = true;
+    useDirectMouseInput = (Mouse::feed != nullptr);
     useDirectKeyboardInput = (Keyboard::_states && Keyboard::_inputs && Keyboard::_gameControllerId);
 }
 

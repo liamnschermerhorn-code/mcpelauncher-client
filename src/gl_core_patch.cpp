@@ -25,8 +25,10 @@ void GLCorePatch::install(void* handle) {
 #else
     void *ptr = nullptr;
 #endif
-    if (!ptr)
-        throw std::runtime_error("Failed to find gl::supportsImmediateMode");
+    if (!ptr) {
+        Log::warn("GLCorePatch", "Failed to find gl::supportsImmediateMode (no pattern for this arch), skipping GL patches");
+        return;
+    }
     unsigned char replace[6] = { 0xB8, 0x00, 0x00, 0x00, 0x00, 0xC3 };
     memcpy(ptr, replace, 6);
 
@@ -90,7 +92,7 @@ void GLCorePatch::glBindBuffer(int target, unsigned int buffer) {
 }
 
 bool GLCorePatch::mustUseDesktopGL() {
-#ifdef __APPLE__
+#if defined(__APPLE__)
     return true;
 #else
     return false;

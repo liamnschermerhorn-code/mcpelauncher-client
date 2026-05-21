@@ -9,6 +9,7 @@ class ThreadMover {
 private:
     static ThreadMover instance;
 
+    std::atomic_bool armed = false;
     std::atomic_bool main_thread_started = false;
 
     struct main_thread_info {
@@ -23,6 +24,11 @@ private:
 public:
     static void hookLibC(std::unordered_map<std::string, void*> &syms);
 
+    static void arm() { instance.armed = true; }
+
     static void executeMainThread();
+
+    // The android_app* pointer captured from the first pthread_create arg
+    static std::atomic<void*> capturedArg;
 
 };

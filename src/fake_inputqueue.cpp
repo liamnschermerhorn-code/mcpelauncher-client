@@ -57,6 +57,23 @@ void FakeInputQueue::initHybrisHooks(std::unordered_map<std::string, void*> &sym
     syms["AMotionEvent_getAxisValue"] = (void *) +[](const AInputEvent *event, int32_t axis, size_t pointerIndex) {
         return ((const FakeMotionEvent *) (const void *) event)->axisFunction(axis);
     };
+    // Historical-sample variants — used by older Bedrock (1.20.x) for gesture
+    // smoothing. We don't emit historical samples, so return 0 / current value.
+    syms["AMotionEvent_getHistorySize"] = (void *) +[](const AInputEvent *event) -> size_t {
+        return 0;
+    };
+    syms["AMotionEvent_getHistoricalX"] = (void *) +[](const AInputEvent *event, size_t pointerIndex, size_t historicalIndex) -> float {
+        return ((const FakeMotionEvent *) (const void *) event)->x;
+    };
+    syms["AMotionEvent_getHistoricalY"] = (void *) +[](const AInputEvent *event, size_t pointerIndex, size_t historicalIndex) -> float {
+        return ((const FakeMotionEvent *) (const void *) event)->y;
+    };
+    syms["AMotionEvent_getHistoricalEventTime"] = (void *) +[](const AInputEvent *event, size_t historicalIndex) -> int64_t {
+        return 0;
+    };
+    syms["AMotionEvent_getHistoricalAxisValue"] = (void *) +[](const AInputEvent *event, int32_t axis, size_t pointerIndex, size_t historicalIndex) -> float {
+        return ((const FakeMotionEvent *) (const void *) event)->axisFunction(axis);
+    };
 }
 
 
