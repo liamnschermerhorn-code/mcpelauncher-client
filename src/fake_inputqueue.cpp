@@ -78,6 +78,7 @@ void FakeInputQueue::initHybrisHooks(std::unordered_map<std::string, void*> &sym
 
 
 int FakeInputQueue::getEvent(FakeInputEvent **event) {
+    std::lock_guard<std::mutex> lock(mutex);
     if (!keyEvents.empty()) {
         *event = &keyEvents.front();
         return 0;
@@ -90,11 +91,12 @@ int FakeInputQueue::getEvent(FakeInputEvent **event) {
 }
 
 void FakeInputQueue::finishEvent(FakeInputEvent *event) {
-    if (&keyEvents.front() == event) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!keyEvents.empty() && &keyEvents.front() == event) {
         keyEvents.pop_front();
         return;
     }
-    if (&motionEvents.front() == event) {
+    if (!motionEvents.empty() && &motionEvents.front() == event) {
         motionEvents.pop_front();
         return;
     }
@@ -102,9 +104,29 @@ void FakeInputQueue::finishEvent(FakeInputEvent *event) {
 }
 
 void FakeInputQueue::addEvent(FakeKeyEvent event) {
+    std::lock_guard<std::mutex> lock(mutex);
     keyEvents.push_back(event);
 }
 
 void FakeInputQueue::addEvent(FakeMotionEvent event) {
+    std::lock_guard<std::mutex> lock(mutex);
     motionEvents.push_back(std::move(event));
+}
+
+void FakeInputQueue::drain(size_t maxEvents,
+                            std::vector<FakeKeyEvent> &keysOut,
+                            std::vector<FakeMotionEvent> &motionsOut) {
+    std::lock_guard<std::mutex> lock(mutex);
+    size_t budget = (maxEvents == 0) ? SIZE_MAX : maxEvents;
+    // Key events first so DOWN/UP semantics are honored before motion noise.
+    while (!keyEvents.empty() && budget > 0) {
+        keysOut.push_back(keyEvents.front());
+        keyEvents.pop_front();
+        --budget;
+    }
+    while (!motionEvents.empty() && budget > 0) {
+        motionsOut.push_back(std::move(motionEvents.front()));
+        motionEvents.pop_front();
+        --budget;
+    }
 }

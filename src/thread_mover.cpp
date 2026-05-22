@@ -9,6 +9,10 @@
 #include <chrono>
 #include <GLFW/glfw3.h>
 
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#endif
+
 ThreadMover ThreadMover::instance;
 std::atomic<void*> ThreadMover::capturedArg{nullptr};
 
@@ -73,5 +77,26 @@ void ThreadMover::hookLibC(std::unordered_map<std::string, void *> &syms) {
 
 void ThreadMover::executeMainThread() {
     auto info = ThreadMover::instance.main_thread_promise.get_future().get();
+#ifdef __APPLE__
+    fprintf(stderr, "[ThreadMover] running game on worker thread; main thread "
+                    "enters AppKit event pump\n");
+
+    std::atomic<bool> done{false};
+    std::thread worker([&info, &done]() {
+        info.main_thread_fn(info.main_thread_arg);
+        done.store(true, std::memory_order_release);
+    });
+
+    // Main thread: pump AppKit events + drain main dispatch queue until the
+    // worker finishes. glfwPollEvents processes NSEvents; CFRunLoopRunInMode
+    // drains the dispatch_main queue (so dispatch_sync from worker can run).
+    while (!done.load(std::memory_order_acquire)) {
+        glfwPollEvents();
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.010, true);
+    }
+    worker.join();
+    fprintf(stderr, "[ThreadMover] game worker exited\n");
+#else
     info.main_thread_fn(info.main_thread_arg);
+#endif
 }

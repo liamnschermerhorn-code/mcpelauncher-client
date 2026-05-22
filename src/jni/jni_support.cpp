@@ -3,14 +3,17 @@
 #include <cstdlib>
 #include <cstdint>
 #include <atomic>
+#include <chrono>
 #include <typeinfo>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <cerrno>
+#include <android/input.h>
 #include <FileUtil.h>
 #include <mcpelauncher/path_helper.h>
 #include <mcpelauncher/linker.h>
 #include "jni_support.h"
+#include "xal_platform.h"
 #include "xbox_live.h"
 #include "cert_manager.h"
 #include "package_source.h"
@@ -304,6 +307,10 @@ void JniSupport::startGame(ANativeActivity_createFunc *activityOnCreate) {
     FakeJni::LocalFrame frame (vm);
 
     vm.attachLibrary("libminecraftpe.so", "", {linker::dlopen, linker::dlsym, linker::dlclose});
+    // Register XAL platform stubs IMMEDIATELY after libminecraftpe loads,
+    // before any other patches. XAL may cache handler state on its first
+    // async operation; setting handlers early avoids the race.
+    xal_platform::registerStubs();
     patchV8RwxFlag();
     patchHeadphonesNoOp();
     // patchCxaThrowNoOp(); // disabled — globally suppressing __cxa_throw caused recursive abort
@@ -354,6 +361,10 @@ void JniSupport::startGameActivity(GameActivity_createFunc *activityOnCreate) {
     FakeJni::LocalFrame frame (vm);
 
     vm.attachLibrary("libminecraftpe.so", "", {linker::dlopen, linker::dlsym, linker::dlclose});
+    // Register XAL platform stubs IMMEDIATELY after libminecraftpe loads,
+    // before any other patches. XAL may cache handler state on its first
+    // async operation; setting handlers early avoids the race.
+    xal_platform::registerStubs();
     patchV8RwxFlag();
     patchHeadphonesNoOp();
     // patchCxaThrowNoOp(); // disabled — globally suppressing __cxa_throw caused recursive abort
@@ -395,7 +406,7 @@ void JniSupport::startGameActivity(GameActivity_createFunc *activityOnCreate) {
 
     // Allocate the full NativeCode-sized struct (632 bytes) on the heap
     // to match what initializeNativeCode would allocate
-    auto* heapActivity = (GameActivity*)calloc(1, 0x278);
+    heapActivity = (GameActivity*)calloc(1, 0x278);
     // Copy the reference to point to heap allocation
     // (gameActivity reference still points to member storage, but we'll use heapActivity)
     heapActivity->callbacks = &gameActivityCallbacks;
@@ -531,6 +542,89 @@ void JniSupport::onReturnKeyPressed() {
     auto returnPressed = activity->getClass().getMethod("()V", "nativeReturnKeyPressed");
     if (returnPressed)
         returnPressed->invoke(frame.getJniEnv(), activity.get());
+}
+
+// AndroidX game-activity uses these axis indices for X/Y inside the
+// pointer's axisValues array (see motion event MotionEvent.AXIS_X = 0,
+// AXIS_Y = 1 in Android's source).
+#define MCPE_AXIS_X 0
+#define MCPE_AXIS_Y 1
+
+void JniSupport::onTouchEvent(int32_t action, int32_t pointerId, float x, float y, int32_t button) {
+    if (!useGameActivity || !heapActivity || !gameActivityCallbacks.onTouchEvent)
+        return;
+    // Bedrock has its OWN allocator (not macOS libsystem_malloc). Its
+    // `operator delete` at libminecraftpe._ZdlPv calls a vtable method on a
+    // private heap object. If we allocate via host malloc/calloc, Bedrock's
+    // delete asserts "pointer not allocated by me" → abort.
+    // Solution: dlsym Bedrock's `operator new` (_Znwm) and allocate through it.
+    typedef void* (*BedrockNewFn)(size_t);
+    static BedrockNewFn bedrockNew = []() -> BedrockNewFn {
+        void* h = linker::dlopen("libminecraftpe.so", 0);
+        return h ? (BedrockNewFn) linker::dlsym(h, "_Znwm") : nullptr;
+    }();
+    auto *ev = bedrockNew
+        ? (GameActivityMotionEvent*) bedrockNew(sizeof(GameActivityMotionEvent))
+        : (GameActivityMotionEvent*) calloc(1, sizeof(GameActivityMotionEvent));
+    if (!ev) return;
+    memset(ev, 0, sizeof(*ev));
+    ev->deviceId = 0;
+    ev->source = AINPUT_SOURCE_TOUCHSCREEN;
+    ev->action = action;
+    auto now = std::chrono::steady_clock::now().time_since_epoch();
+    int64_t nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+    ev->eventTime = nanos;
+    ev->downTime = nanos;
+    ev->flags = 0;
+    ev->metaState = 0;
+    ev->actionButton = button;
+    ev->buttonState = (action == AMOTION_EVENT_ACTION_DOWN) ? button : 0;
+    ev->classification = 0;
+    ev->edgeFlags = 0;
+    ev->pointerCount = 1;
+    ev->pointers[0].id = pointerId;
+    ev->pointers[0].toolType = 3; // AMOTION_EVENT_TOOL_TYPE_MOUSE
+    ev->pointers[0].axisValues[MCPE_AXIS_X] = x;
+    ev->pointers[0].axisValues[MCPE_AXIS_Y] = y;
+    ev->pointers[0].rawX = x;
+    ev->pointers[0].rawY = y;
+    ev->precisionX = 1.0f;
+    ev->precisionY = 1.0f;
+    gameActivityCallbacks.onTouchEvent(heapActivity, ev);
+    // Bedrock owns ev now and frees it via GameActivityMotionEvent_destroy.
+}
+
+void JniSupport::onKeyEvent(bool isDown, int32_t androidKeyCode, int32_t metaState) {
+    if (!useGameActivity || !heapActivity)
+        return;
+    auto cb = isDown ? gameActivityCallbacks.onKeyDown : gameActivityCallbacks.onKeyUp;
+    if (!cb)
+        return;
+    // Allocate via Bedrock's allocator (see onTouchEvent comment).
+    typedef void* (*BedrockNewFn)(size_t);
+    static BedrockNewFn bedrockNew = []() -> BedrockNewFn {
+        void* h = linker::dlopen("libminecraftpe.so", 0);
+        return h ? (BedrockNewFn) linker::dlsym(h, "_Znwm") : nullptr;
+    }();
+    auto *ev = bedrockNew
+        ? (GameActivityKeyEvent*) bedrockNew(sizeof(GameActivityKeyEvent))
+        : (GameActivityKeyEvent*) calloc(1, sizeof(GameActivityKeyEvent));
+    if (!ev) return;
+    memset(ev, 0, sizeof(*ev));
+    ev->deviceId = 0;
+    ev->source = AINPUT_SOURCE_KEYBOARD;
+    ev->action = isDown ? AKEY_EVENT_ACTION_DOWN : AKEY_EVENT_ACTION_UP;
+    auto now = std::chrono::steady_clock::now().time_since_epoch();
+    int64_t nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+    ev->eventTime = nanos;
+    ev->downTime = nanos;
+    ev->flags = 0;
+    ev->metaState = metaState;
+    ev->modifiers = metaState;
+    ev->repeatCount = 0;
+    ev->keyCode = androidKeyCode;
+    ev->scanCode = androidKeyCode;
+    cb(heapActivity, ev);
 }
 
 void JniSupport::setGameControllerConnected(int devId, bool connected) {

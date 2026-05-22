@@ -43,24 +43,36 @@ void WindowCallbacks::onClose() {
 void WindowCallbacks::onMouseButton(double x, double y, int btn, MouseButtonAction action) {
     if (btn < 1 || btn > 3)
         return;
-    if (useDirectMouseInput)
+    if (useDirectMouseInput) {
         Mouse::feed((char) btn, (char) (action == MouseButtonAction::PRESS ? 1 : 0), (short) x, (short) y, 0, 0);
-    else if (action == MouseButtonAction::PRESS)
-        inputQueue.addEvent(FakeMotionEvent(AMOTION_EVENT_ACTION_DOWN, 0, x, y));
-    else if (action == MouseButtonAction::RELEASE)
-        inputQueue.addEvent(FakeMotionEvent(AMOTION_EVENT_ACTION_UP, 0, x, y));
+        return;
+    }
+    int32_t aaction = (action == MouseButtonAction::PRESS)
+        ? AMOTION_EVENT_ACTION_DOWN : AMOTION_EVENT_ACTION_UP;
+    // Note: GameActivity onTouchEvent must be invoked from the GAME thread
+    // (not the main thread). FakeLooper::pollAll drains inputQueue and calls
+    // jniSupport.onTouchEvent from the game thread, so just enqueue here.
+    // Encode the button into pointerId (0=move, 1=left etc.) so the drain can
+    // reconstruct it; FakeMotionEvent doesn't carry button info otherwise.
+    inputQueue.addEvent(FakeMotionEvent(aaction, btn, x, y));
 }
 void WindowCallbacks::onMousePosition(double x, double y) {
-    if (useDirectMouseInput)
+    if (useDirectMouseInput) {
         Mouse::feed(0, 0, (short) x, (short) y, 0, 0);
-    else
-        inputQueue.addEvent(FakeMotionEvent(AMOTION_EVENT_ACTION_MOVE, 0, x, y));
+        return;
+    }
+    // Skip MOVE dispatch via GameActivity onTouchEvent: Android's touch state
+    // machine treats MOVE without a preceding DOWN as invalid (should be
+    // HOVER_MOVE instead). Bedrock aborts on the mismatch. Keep inputQueue
+    // populated for ANativeActivity-style builds.
+    inputQueue.addEvent(FakeMotionEvent(AMOTION_EVENT_ACTION_MOVE, 0, x, y));
 }
 void WindowCallbacks::onMouseRelativePosition(double x, double y) {
-    if (useDirectMouseInput)
+    if (useDirectMouseInput) {
         Mouse::feed(0, 0, 0, 0, (short) x, (short) y);
-    else
-        inputQueue.addEvent(FakeMotionEvent(AMOTION_EVENT_ACTION_MOVE, 0, x, y));
+        return;
+    }
+    inputQueue.addEvent(FakeMotionEvent(AMOTION_EVENT_ACTION_MOVE, 0, x, y));
 }
 void WindowCallbacks::onMouseScroll(double x, double y, double dx, double dy) {
     char cdy = (char) std::max(std::min(dy * 127.0, 127.0), -127.0);
@@ -100,17 +112,20 @@ void WindowCallbacks::onKeyboard(KeyCode key, KeyAction action) {
         return;
     }
 
-    if (action == KeyAction::PRESS)
+    if (action == KeyAction::PRESS) {
         inputQueue.addEvent(FakeKeyEvent(AKEY_EVENT_ACTION_DOWN, mapMinecraftToAndroidKey(key)));
-    else if (action == KeyAction::RELEASE)
+    } else if (action == KeyAction::RELEASE) {
         inputQueue.addEvent(FakeKeyEvent(AKEY_EVENT_ACTION_UP, mapMinecraftToAndroidKey(key)));
-
+    }
 }
 void WindowCallbacks::onKeyboardText(std::string const& c) {
-    if (c == "\n" && !jniSupport.getTextInputHandler().isMultiline())
-        jniSupport.onReturnKeyPressed();
-    else
-        jniSupport.getTextInputHandler().onTextInput(c);
+    // NOTE: jniSupport.onReturnKeyPressed() invokes Bedrock's
+    // nativeReturnKeyPressed via FakeJni on the MAIN thread, which blocks
+    // the AppKit event pump and triggers macOS's unresponsive-app SIGKILL.
+    // Skip it until we have a way to dispatch onto the game thread.
+    // (Bedrock's nativeReturnKeyPressed only dismisses text-input keyboards
+    // anyway; button dialogs need real touch input.)
+    jniSupport.getTextInputHandler().onTextInput(c);
 }
 void WindowCallbacks::onPaste(std::string const& str) {
     jniSupport.getTextInputHandler().onTextInput(str);

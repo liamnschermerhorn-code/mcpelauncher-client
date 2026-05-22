@@ -71,6 +71,11 @@ public:
 
     int pollAll(int timeoutMillis, int *outFd, int *outEvents, void **outData);
 
+    // Pop pending input events from fakeInputQueue and dispatch them to
+    // GameActivity callbacks. Called from the render thread via the
+    // FakeEGL pre-swap hook.
+    void drainInputToGameActivity();
+
 
     static void initHybrisHooks(std::unordered_map<std::string, void*> &syms);
 

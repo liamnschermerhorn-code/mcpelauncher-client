@@ -236,21 +236,10 @@ public:
 
     void pickImage(FakeJni::JLong callback);
 
-    FakeJni::JInt getDisplayWidth() {
-        return options.windowWidth;
-    }
-
-    FakeJni::JInt getDisplayHeight() {
-        return options.windowHeight;
-    }
-
-    FakeJni::JInt getScreenWidth() {
-        return options.windowWidth;
-    }
-
-    FakeJni::JInt getScreenHeight() {
-        return options.windowHeight;
-    }
+    FakeJni::JInt getDisplayWidth() { return options.windowWidth; }
+    FakeJni::JInt getDisplayHeight() { return options.windowHeight; }
+    FakeJni::JInt getScreenWidth() { return options.windowWidth; }
+    FakeJni::JInt getScreenHeight() { return options.windowHeight; }
 
     FakeJni::JInt getPlatformDpi() {
         return 160;
@@ -328,7 +317,11 @@ public:
     FakeJni::JBoolean getIsRunningInBrowserStack() { return false; }
     FakeJni::JFloat getKeyboardHeight() { return 0.0f; }
     std::shared_ptr<FakeJni::JString> getLegacyExternalStoragePath(std::shared_ptr<FakeJni::JString>) {
-        return std::make_shared<FakeJni::JString>(storageDirectory);
+        // Return empty string: there's no separate legacy storage on macOS,
+        // so Bedrock should not prompt to migrate. Returning the same path
+        // as getExternalStoragePath confuses Bedrock into showing a no-op
+        // "New storage location" migration prompt that blocks startup.
+        return std::make_shared<FakeJni::JString>("");
     }
     std::shared_ptr<FakeJni::JString> getProfileId() {
         return std::make_shared<FakeJni::JString>("");

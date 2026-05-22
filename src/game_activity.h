@@ -12,9 +12,63 @@ struct GameActivity;
 // Callback for saving instance state
 typedef void (*SaveInstanceStateRecallback)(const char *bytes, int len, void *context);
 
-// Stub types for events we don't fully implement yet
-struct GameActivityMotionEvent;
-struct GameActivityKeyEvent;
+// Layouts below match AndroidX game-activity 2.0.x — same library Bedrock
+// 1.20+ is compiled against. Field offsets must be exact or the game reads
+// garbage when our launcher dispatches input.
+
+#define GAMEACTIVITY_MAX_NUM_POINTERS_IN_MOTION_EVENT 8
+#define GAMEACTIVITY_POINTER_INFO_AXIS_COUNT 48
+
+typedef struct GameActivityPointerAxes {
+    int32_t id;
+    int32_t toolType;
+    float axisValues[GAMEACTIVITY_POINTER_INFO_AXIS_COUNT];
+    float rawX;
+    float rawY;
+} GameActivityPointerAxes;
+
+// CANONICAL AGDK layout (from
+// android.googlesource.com/.../game-activity/.../GameActivityEvents.h).
+// Historical-sample fields come BEFORE precisionX/Y. Bedrock 1.26's
+// GameActivityMotionEvent_destroy() free()s the three pointer fields at
+// offsets 0x6c8, 0x6d0, 0x6d8 — those MUST line up with historicalEventTimesMillis,
+// historicalEventTimesNanos, historicalAxisValues (calloc keeps them NULL → safe free).
+typedef struct GameActivityMotionEvent {
+    int32_t deviceId;
+    int32_t source;
+    int32_t action;
+    int64_t eventTime;
+    int64_t downTime;
+    int32_t flags;
+    int32_t metaState;
+    int32_t actionButton;
+    int32_t buttonState;
+    int32_t classification;
+    int32_t edgeFlags;
+    uint32_t pointerCount;
+    GameActivityPointerAxes pointers[GAMEACTIVITY_MAX_NUM_POINTERS_IN_MOTION_EVENT];
+    int historySize;
+    int64_t* historicalEventTimesMillis;
+    int64_t* historicalEventTimesNanos;
+    float* historicalAxisValues;
+    float precisionX;
+    float precisionY;
+} GameActivityMotionEvent;
+
+typedef struct GameActivityKeyEvent {
+    int32_t deviceId;
+    int32_t source;
+    int32_t action;
+    int64_t eventTime;
+    int64_t downTime;
+    int32_t flags;
+    int32_t metaState;
+    int32_t modifiers;
+    int32_t repeatCount;
+    int32_t keyCode;
+    int32_t scanCode;
+} GameActivityKeyEvent;
+
 struct GameTextInputState;
 
 typedef struct GameActivityCallbacks {

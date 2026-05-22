@@ -3,8 +3,10 @@
 #include <android/input.h>
 #include <deque>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 struct FakeInputEvent {
     int32_t source, type;
@@ -33,13 +35,17 @@ struct FakeMotionEvent : FakeInputEvent {
 class FakeInputQueue {
 
 private:
+    mutable std::mutex mutex;
     std::deque<FakeKeyEvent> keyEvents;
     std::deque<FakeMotionEvent> motionEvents;
 
 public:
     static void initHybrisHooks(std::unordered_map<std::string, void*> &syms);
 
-    bool hasEvents() const { return !keyEvents.empty() || !motionEvents.empty(); }
+    bool hasEvents() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        return !keyEvents.empty() || !motionEvents.empty();
+    }
 
     int getEvent(FakeInputEvent **event);
 
@@ -49,5 +55,12 @@ public:
     void addEvent(FakeKeyEvent event);
 
     void addEvent(FakeMotionEvent event);
+
+    // Pop up to `maxEvents` from the queue (key events first, then motion).
+    // Returns copies so the caller can dispatch them WITHOUT holding the lock.
+    // Pass 0 to drain everything.
+    void drain(size_t maxEvents,
+               std::vector<FakeKeyEvent> &keysOut,
+               std::vector<FakeMotionEvent> &motionsOut);
 
 };

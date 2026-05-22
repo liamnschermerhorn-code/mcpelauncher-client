@@ -5,6 +5,7 @@
 #include "gl_core_patch.h"
 #include "core_patches.h"
 #include "fake_egl.h"
+#include <libc_shim.h>
 #include <sys/poll.h>
 #include <unistd.h>
 
@@ -98,6 +99,44 @@ void FakeLooper::prepare() {
     // Release the GL context from this thread so the render thread can claim it
     // via eglMakeCurrent. On macOS, a context can only be current on one thread.
     associatedWindow->releaseContext();
+
+    // Register a pre-swap hook that drains queued input events and dispatches
+    // them via GameActivity callbacks. The hook runs on the render thread
+    // (the only thread allowed to call eglSwapBuffers), so ANGLE's TLS GL
+    // state lookups succeed there — direct calls from any other thread crash
+    // with a NULL deref in libGLESv2.
+    FakeLooper* self = this;
+    FakeEGL::setPreSwapCallback([self]() {
+        self->drainInputToGameActivity();
+    });
+    Log::info("FakeLooper", "Registered preSwap callback for input dispatch");
+}
+
+void FakeLooper::drainInputToGameActivity() {
+#if defined(__aarch64__) && defined(__APPLE__)
+    // This runs on the render thread, which was created by ANGLE / macOS
+    // pthread, not by our shimmed pthread_create. That means TLS_SLOT_STACK_GUARD
+    // (TPIDRRO_EL0 + 0x28) wasn't initialized by setup_bionic_tls, so Bedrock's
+    // __stack_chk_guard reads return stale macOS pthread data → canary mismatch
+    // → __stack_chk_fail abort. Write our canary into the slot every dispatch
+    // (idempotent, cheap) so the slot is correct when Bedrock's function entry
+    // AND exit re-read it.
+    shim::setup_bionic_tls();
+#endif
+    if (!jniSupport) return;
+    std::vector<FakeKeyEvent> keys;
+    std::vector<FakeMotionEvent> motions;
+    fakeInputQueue.drain(16, keys, motions);
+    if (keys.empty() && motions.empty())
+        return;
+    for (auto &k : keys) {
+        jniSupport->onKeyEvent(k.action == AKEY_EVENT_ACTION_DOWN, k.keyCode, 0);
+    }
+    // Render-thread dispatch path DISABLED — dispatch happens from
+    // FakeLooper::pollAll on the GAME thread instead. Bedrock's allocator
+    // is thread-local; alloc must match free thread. Keep this function as
+    // a no-op so the preSwap hook stays harmless.
+    (void)motions;
 }
 
 FakeLooper::~FakeLooper() {
@@ -181,6 +220,28 @@ int FakeLooper::pollAll(int timeoutMillis, int *outFd, int *outEvents, void **ou
         if (inputEntry && fakeInputQueue.hasEvents()) {
             inputEntry.fill(outFd, outData);
             return inputEntry.ident;
+        }
+
+        // Drain pending input on the GAME thread. Bedrock has a thread-local
+        // allocator: `_Znwm` and `_ZdlPv` both reference the same allocator
+        // object but Bedrock buffers the event and later frees from this
+        // (game) thread. Allocating from preSwap (render thread) gave the
+        // wrong heap, hence "POINTER NOT ALLOCATED" abort. Dispatch from
+        // here so alloc + free happen on the same thread.
+        if (jniSupport) {
+            std::vector<FakeKeyEvent> keys;
+            std::vector<FakeMotionEvent> motions;
+            fakeInputQueue.drain(16, keys, motions);
+            for (auto &k : keys) {
+                jniSupport->onKeyEvent(k.action == AKEY_EVENT_ACTION_DOWN,
+                                       k.keyCode, 0);
+            }
+            for (auto &m : motions) {
+                if (m.action != AMOTION_EVENT_ACTION_DOWN &&
+                    m.action != AMOTION_EVENT_ACTION_UP)
+                    continue;
+                jniSupport->onTouchEvent(m.action, 0, m.x, m.y, m.pointerId);
+            }
         }
 
         return -999; // no events

@@ -1,6 +1,8 @@
 #include "fake_egl.h"
 #include "gl_core_patch.h"
+#include <functional>
 #include <map>
+#include <pthread.h>
 
 #define __ANDROID__
 #include <EGL/egl.h>
@@ -25,13 +27,29 @@ static void *macOSGetGLSymbol(const char *name) {
 #include <objc/objc.h>
 #include <objc/message.h>
 #include <dispatch/dispatch.h>
+#include <pthread.h>
 
 // Cached CAMetalLayer — set up once on main thread during window creation
 static void* g_cachedMetalLayer = nullptr;
 
-// Prepare the CAMetalLayer on the contentView. MUST be called on the main thread
-// (e.g., during window show). This avoids deadlocks from cross-thread dispatch.
+// Prepare the CAMetalLayer on the contentView. MUST run on the macOS main
+// thread because it touches NSWindow.contentView and sets the view's layer.
+// With the game now on a worker thread, callers from the worker MUST
+// dispatch_sync into main. We do that inline here.
+static void prepareMetalLayerForWindow_main(void* nsWindow);
+
 void prepareMetalLayerForWindow(void* nsWindow) {
+    if (!nsWindow) return;
+    if (pthread_main_np()) {
+        prepareMetalLayerForWindow_main(nsWindow);
+        return;
+    }
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        prepareMetalLayerForWindow_main(nsWindow);
+    });
+}
+
+static void prepareMetalLayerForWindow_main(void* nsWindow) {
     if (!nsWindow) return;
     // [nsWindow contentView]
     id contentView = ((id(*)(id, SEL))objc_msgSend)((id)nsWindow, sel_registerName("contentView"));
@@ -47,26 +65,45 @@ void prepareMetalLayerForWindow(void* nsWindow) {
     fprintf(stderr, "[ANGLE] contentView bounds (points): %.0f x %.0f\n",
             bounds.w, bounds.h);
 
-    // Create a CAMetalLayer and set it as the view's layer
+    // Create a CAMetalLayer and set it as the view's layer.
+    // Do NOT call setContentsScale: or setDrawableSize:. macOS picks defaults
+    // from the window's backingScaleFactor (= 2.0 on Retina), yielding a
+    // 2880x1554 pixel drawable for a 1440x777 point contentView. That matches
+    // what glfwGetFramebufferSize reports to the game, so Bedrock's UI lays
+    // out inside the drawable bounds instead of rendering off the right edge.
     Class caMetalLayerClass = objc_getClass("CAMetalLayer");
     if (caMetalLayerClass) {
         id metalLayer = ((id(*)(id, SEL))objc_msgSend)((id)caMetalLayerClass, sel_registerName("layer"));
         if (metalLayer) {
-            // Pin the drawable to the point-size of the window so Bedrock's UI
-            // layout (which uses framebuffer dimensions as the logical screen
-            // size) matches what's actually visible. Without this, Retina 2x
-            // backbuffer makes the game think the screen is twice as big and
-            // UI elements get positioned off the visible area.
+            // CAMetalLayer's default contentsScale is 1.0 — it does NOT inherit
+            // from the parent window's backingScaleFactor. That means the
+            // drawable defaults to frame*1.0 (1440x777) while the game's
+            // glfwGetFramebufferSize returns frame*backingScale (2880x1554)
+            // via [contentView convertRectToBacking:]. Mismatch → anything
+            // the game draws past pixel 1440 is clipped. Match the layer to
+            // the window's backing scale so drawable = 2880x1554 = framebuffer.
+            id _win = ((id(*)(id, SEL))objc_msgSend)(contentView, sel_registerName("window"));
+            double winScale = _win
+                ? ((double(*)(id, SEL))objc_msgSend)(_win, sel_registerName("backingScaleFactor"))
+                : 2.0;
             ((void(*)(id, SEL, double))objc_msgSend)(
-                metalLayer, sel_registerName("setContentsScale:"), 1.0);
-            struct CGSize_local { double w, h; } drawable = { bounds.w, bounds.h };
-            ((void(*)(id, SEL, CGSize_local))objc_msgSend)(
-                metalLayer, sel_registerName("setDrawableSize:"), drawable);
+                metalLayer, sel_registerName("setContentsScale:"), winScale);
+
             // [contentView setLayer:metalLayer]
             ((void(*)(id, SEL, id))objc_msgSend)(contentView, sel_registerName("setLayer:"), metalLayer);
             g_cachedMetalLayer = (void*)metalLayer;
-            fprintf(stderr, "[ANGLE] Set CAMetalLayer=%p drawableSize=%.0fx%.0f on contentView\n",
-                    g_cachedMetalLayer, drawable.w, drawable.h);
+
+            // Ensure the window forwards key events to this contentView. After
+            // we swap in a CAMetalLayer, AppKit can drop the firstResponder
+            // chain; explicitly making the contentView first responder
+            // restores keyboard input.
+            id _winFR = ((id(*)(id, SEL))objc_msgSend)(contentView, sel_registerName("window"));
+            if (_winFR) {
+                ((BOOL(*)(id, SEL, id))objc_msgSend)(
+                    _winFR, sel_registerName("makeFirstResponder:"), contentView);
+                fprintf(stderr, "[ANGLE-diag] makeFirstResponder:contentView called\n");
+            }
+
             return;
         }
     }
@@ -600,12 +637,27 @@ EGLBoolean eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface read, 
     return EGL_TRUE;
 }
 
+static std::function<void()> g_preSwapCallback;
+
 EGLBoolean eglSwapBuffers(EGLDisplay display, EGLSurface surface) {
     static int swapCount = 0;
     swapCount++;
     if (swapCount <= 5 || swapCount % 300 == 0)
-        fprintf(stderr, ">>> eglSwapBuffers #%d (surface=%p, ANGLE=%d)\n",
-                swapCount, (void*)surface, angle_backend::enabled);
+        fprintf(stderr, ">>> eglSwapBuffers #%d (surface=%p, ANGLE=%d, tid=%p)\n",
+                swapCount, (void*)surface, angle_backend::enabled,
+                (void*)pthread_self());
+    // Pre-swap hook: runs on the render thread (the one with GL context
+    // current). Used to dispatch input events into Bedrock, which can't be
+    // done from any other thread (ANGLE TLS lookups crash).
+    if (g_preSwapCallback) {
+        try {
+            g_preSwapCallback();
+        } catch (const std::exception &e) {
+            fprintf(stderr, "[FakeEGL] preSwap callback threw: %s\n", e.what());
+        } catch (...) {
+            fprintf(stderr, "[FakeEGL] preSwap callback threw (unknown)\n");
+        }
+    }
     if (angle_backend::enabled) {
         auto it = angle_backend::surfaceMap.find((void*)surface);
         EGLSurface realSurface = (it != angle_backend::surfaceMap.end()) ? it->second : surface;
@@ -865,6 +917,10 @@ void *eglGetProcAddress(const char *name) {
     return result;
 }
 
+}
+
+void FakeEGL::setPreSwapCallback(std::function<void()> cb) {
+    fake_egl::g_preSwapCallback = std::move(cb);
 }
 
 void FakeEGL::setProcAddrFunction(void *(*fn)(const char *)) {
